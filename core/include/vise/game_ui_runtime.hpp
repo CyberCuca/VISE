@@ -124,6 +124,8 @@ struct GameUiGame {
     void* (*pause_is_panel)(void* node) = nullptr;
     // Portable hosts can inject visibility; production reads the verified screen table.
     bool (*pause_is_open)() = nullptr;
+    // UIAPPS::_CLOSE_ALL_UIAPPS impl (0x44F8570): thread-safe enqueue of CloseAllUiApps.
+    uint8_t (*pause_close_all)() = nullptr;
 
     // Settings rows: the native rows builder (byte-checked before use).
     int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
@@ -170,6 +172,8 @@ struct GameUiGame {
         void* src_plus_8,
         uint32_t new_count,
         int32_t scroll_mode) = nullptr;
+    void* (*phone_event_queue)() = nullptr;
+    uint8_t (*phone_enqueue)(void* queue, uint32_t channel, const void* event) = nullptr;
 
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
@@ -307,13 +311,27 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept;
 
 // Drain queued row pictures and answer shutdown requests on the game thread.
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
+enum class PhoneNotificationKind : uint8_t {
+    app = 0,
+    sms = 1,
+    call = 2,
+};
+
 inline constexpr uint32_t phone_notification_sound = 0x175D347Au;
 inline constexpr uint32_t phone_ring_sound = 0xE078DA14u;
 inline constexpr uint32_t phone_hangup_sound = 0xC45824E7u;
 // Returns NOT_FOUND only when the provider is unbound (card fallback).
 vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
-                                   uint64_t picture, uint32_t duration_ms, bool call_badge,
-                                   uint32_t& id) noexcept;
+                                   uint64_t picture, uint32_t duration_ms,
+                                   PhoneNotificationKind kind, uint32_t& id, uint32_t contact_id = 0u) noexcept;
+inline vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
+                                          uint64_t picture, uint32_t duration_ms, bool call_badge,
+                                          uint32_t& id) noexcept
+{
+    return game_ui_phone_notify(
+        runtime, title, body, picture, duration_ms,
+        call_badge ? PhoneNotificationKind::call : PhoneNotificationKind::app, id);
+}
 bool game_ui_phone_sound(GameUiRuntime& runtime, uint32_t cue) noexcept;
 vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept;
 
@@ -376,6 +394,8 @@ struct GameUiRuntime {
     std::atomic<bool> radio_disabled{false};
     bool pause_symbols_ok = false;
     std::atomic<bool> pause_ready{false};    // symbols + the four pause detours
+    std::atomic<bool> pause_close_ready{false};
+    std::atomic<bool> pause_close_disabled{false};
     bool settings_symbols_ok = false;
     std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
     std::atomic<bool> hud_disabled{false};
@@ -402,8 +422,9 @@ struct GameUiRuntime {
         uint32_t icon_index = 5u; // stock source child (Settings by default)
         uint32_t texture_icon = 0u; // 0 = template icon, 7 = stock Quit icon texture
         std::string body;
-        void* widget = nullptr; // the row widget found at attach
-        uint64_t page = 0u;     // open alert page, 0 when closed
+        void* widget = nullptr;      // the row widget found at attach
+        void* last_widget = nullptr; // surviving widget pointer before temporary hide
+        uint64_t page = 0u;          // open alert page, 0 when closed
     };
     struct PauseBuild {
         struct Row {
@@ -566,6 +587,7 @@ struct GameUiRuntime {
     } phone_messages{};
     bool phone_symbols_ok = false;
     bool phone_event_symbols_ok = false;
+    bool phone_flow_symbols_ok = false;
     std::atomic<bool> phone_ready{false};
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
@@ -621,8 +643,9 @@ struct GameUiRuntime {
         uint32_t call_id = 0;
         uint64_t picture = 0;
         uint64_t expires = 0;
-        bool call_badge = false;
+        PhoneNotificationKind kind = PhoneNotificationKind::app;
         bool published = false;
+        uint32_t contact_id = 0u;
     };
     std::array<PhoneNotification, 33> phone_notifications{}; // phone_mutex, last slot for ringing
     uint32_t next_notification = 0x56500000u; // disjoint from Messenger reply focus IDs
@@ -638,7 +661,17 @@ struct GameUiRuntime {
     PhoneSound phone_chime{};
     PhoneSound phone_ringtone{};
     std::atomic<bool> phone_resources_live{false};
+    struct PhoneReminder {
+        uint32_t source, title, action;
+        int kind;
+    };
+    struct ReminderCard {
+        std::array<PhoneReminder, 32> items{};
+        uint32_t count = 0;
+    };
+
     std::mutex phone_mutex; // guards the fields below
+    ReminderCard phone_reminders{};
     struct PhoneCallState {
         uint32_t id = 0u;
         uint32_t state = VISE_GAMEUI_PHONE_CALL_IDLE;
@@ -784,6 +817,20 @@ struct GameUiRuntime {
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
+    // A launcher and its streamed Messenger child can start on different ticks,
+    // and Home can register (retiring HUD notices) right before launcher start.
+    struct PhoneSmsOpen {
+        enum class Kick : uint8_t { none, focus, launch, accept, done };
+        uint32_t conv_id = 0u;
+        uint64_t deadline = 0u;
+        bool entered = false;
+        bool pending_launcher = false;
+        Kick kick = Kick::none;
+        bool queued = false;
+        bool inbox_focused = false;
+        uint32_t token_id = 0u;
+    };
+    PhoneSmsOpen phone_sms_open{}; // phone_mutex
 
     // Blips keep style hashes and component addresses. Names and records
     // keep their storage for the life of the process.
@@ -1208,6 +1255,8 @@ void game_ui_phone_hook_install(
     void* field_original,
     void* cleared_original,
     void* text_original) noexcept;
+void game_ui_clear_phone_reminders(GameUiRuntime& runtime) noexcept;
+int game_ui_phone_reminders(GameUiRuntime& runtime, GameUiRuntime::PhoneReminder* out, int cap) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 // Where the phone's page keys are read (tests). With neither source set: the
 // keyboard's arrow keys (GetAsyncKeyState) and an XInput controller's D-pad
@@ -1252,6 +1301,9 @@ void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_install
 void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_installed) noexcept;
 void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 std::atomic<void*>& game_ui_phone_event_original() noexcept;
+inline constexpr uint32_t phone_flow_start_rva = 0x0402F120u;
+std::atomic<void*>& game_ui_phone_flow_original() noexcept;
+extern "C" uint8_t VISE_CALL game_ui_phone_flow_start(void* flow, uint32_t entry) noexcept;
 std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
 // The style test's call target: the call hook publishes the title's set
 // lookup here before its patch goes live.

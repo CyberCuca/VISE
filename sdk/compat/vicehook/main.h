@@ -128,6 +128,8 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
 VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out);
 VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey);
 VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap);
+/* 0.29.2: 1 fits, 0 incompatible, -1 unknown (including unavailable catalogue). */
+VH_API int vehicleModFits(Vehicle vehicle, uint32_t part);
 VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part);
 VH_API BOOL removeVehiclePart(Vehicle vehicle, uint32_t part);
 
@@ -150,6 +152,35 @@ VH_API int getLayerName(char* out, int cap);
 VH_API int getLogPath(char* out, int cap);
 VH_API int getPatterns(char* out, int cap);
 VH_API int getHookBuild(char* out, int cap);
+
+/* 0.30.0 scene controls run on the script thread. Origin is optional
+ * (x, y, z, heading). State bits are loaded (1), started (2), playing (4).
+ * List and reminders return the total even if cap is smaller. */
+#define VH_SCENE_BOOL 1
+#define VH_SCENE_INT 2
+#define VH_SCENE_FLOAT 3
+#define VH_SCENE_HASH 4
+VH_API int animSceneMake(uint32_t scene, const float* origin);
+VH_API BOOL animSceneRelease(int id);
+VH_API BOOL animSceneBind(int id, uint32_t entry, Entity entity);
+VH_API BOOL animSceneStart(int id);
+VH_API BOOL animSceneEnter(int id, Ped ped, uint32_t entry);
+VH_API int animSceneState(int id, uint32_t* state);
+VH_API BOOL animSceneSet(int id, uint32_t var, int kind, double value);
+VH_API BOOL animSceneGet(int id, uint32_t var, int kind, double* out);
+VH_API int animSceneList(int* out, int cap);
+
+/* Last complete Home card. Unknown kinds are reported as zero. */
+#define VH_REMINDER_TEXT 1
+#define VH_REMINDER_SOCIAL 2
+#define VH_REMINDER_NEWS 3
+typedef struct VhPhoneReminder {
+    uint32_t source;
+    uint32_t title;
+    uint32_t action;
+    int kind;
+} VhPhoneReminder;
+VH_API int phoneReminders(VhPhoneReminder* out, int cap);
 
 /* Plugin inventory and deferred reload */
 VH_API void pluginsReload(void);

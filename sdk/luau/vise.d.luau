@@ -7142,6 +7142,7 @@ type ViseBuiltinNativeName =
     | "VISE::_SHOW_OBJECTIVE"
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
+    | "VISE::_START_GPS_ROUTE_TO_BLIP"
     | "VISE::_SET_ENTITY_CAN_BREAK"
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
@@ -7868,6 +7869,7 @@ type ViseGameUiPhoneApi = {
     -- Unavailable on 1.0.2.1; returns (false, "not_supported").
     reminders: () -> (boolean, string?),
     app_lock: (id: number, locked: boolean) -> (boolean, string?),
+    app_dot: (id: number, on: boolean) -> (boolean, string?),
     label_watch: (hash: number, on: boolean?) -> (boolean, string?),
     label_show: (hash: number, shown: number) -> (boolean, string?),
     label_rows: (hash: number, on: boolean?, header: boolean?) -> (boolean, string?),

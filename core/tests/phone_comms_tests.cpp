@@ -33,6 +33,7 @@ struct Mock {
     bool undo_fail = false;
     bool saw_fault = false;
     uint32_t last_style = 0u;
+    uint32_t hint_contact = 0u;
     uint32_t last_label = 0u;
     uint32_t last_screen = 0u;
     uint32_t screen_id = 40u;
@@ -62,11 +63,12 @@ void copy_cap(char* dst, std::size_t cap, const char* src)
     std::snprintf(dst, cap, "%s", src);
 }
 
-uint32_t hint_ok(void* user, const char* title, const char* body, uint32_t style,
+uint32_t hint_ok(void* user, uint32_t contact, const char* title, const char* body, uint32_t style,
                  uint64_t picture, uint32_t duration)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->hint_calls;
+    mock->hint_contact = contact;
     mock->hint_picture = picture;
     mock->hint_duration = duration;
     mock->last_style = style;
@@ -75,7 +77,7 @@ uint32_t hint_ok(void* user, const char* title, const char* body, uint32_t style
     return 10u;
 }
 
-uint32_t feed_ok(void* user, const char* title, const char* body, uint32_t style, uint64_t, uint32_t)
+uint32_t feed_ok(void* user, uint32_t, const char* title, const char* body, uint32_t style, uint64_t, uint32_t)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->feed_calls;
@@ -182,7 +184,7 @@ void trigger_fault()
 #endif
 }
 
-uint32_t hint_fault(void* user, const char*, const char*, uint32_t, uint64_t, uint32_t)
+uint32_t hint_fault(void* user, uint32_t, const char*, const char*, uint32_t, uint64_t, uint32_t)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->hint_calls;
@@ -255,6 +257,7 @@ int test_notify()
     CHECK(phone_notify(native, 0x11u, "Other", "", "Ping", phone_notify_sms, id) == VISE_OK);
     CHECK(phone_comms_notification_at(native, 1u, info));
     CHECK(info.contact == 0x11u);
+    CHECK(mock.hint_contact == info.contact);
     CHECK(std::strcmp(mock.last_title, "Other") == 0);
 
     id = 0u;
@@ -416,11 +419,67 @@ int test_sms_native_select()
     CHECK(std::strcmp(message.body, "No") == 0);
     CHECK(message.direction == phone_sms_outgoing);
 
+    PhoneCommsHooks hooks{};
+    hooks.messenger_poll_open = [](void* user, uint32_t sender) {
+        return sender == 5u && *static_cast<bool*>(user);
+    };
+    bool opened = false;
+    hooks.user = &opened;
+    phone_comms_set_hooks(native, hooks);
+    for (const bool ready : {false, true}) {
+        opened = ready;
+        ctx.reset();
+        ctx.push_u64(contact);
+        ctx.push_i32(-2);
+        CHECK(registry.invoke(sms_poll_reply_native_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0) == (ready ? 1 : 0) && ctx.return_u64(1) == 1u);
+        CHECK(phone_comms_unread(native, contact) == (ready ? 0u : 1u));
+    }
+
     ctx.reset();
     ctx.push_u64(contact);
     ctx.push_u64(0x100000000ull);
     CHECK(registry.invoke(sms_poll_reply_native_hash, ctx) == VISE_ERR_INVALID_ARG);
     CHECK(ctx.return_i32(0) == -1);
+    return 0;
+}
+
+int test_sms_direct_open()
+{
+    PhoneCommsNative native;
+    struct Open {
+        PhoneCommsNative* owner;
+        uint32_t pending;
+        bool sent;
+    } open{&native, 22u, false};
+    PhoneCommsHooks hooks{};
+    hooks.user = &open;
+    hooks.messenger_poll_open = [](void* user, uint32_t contact) {
+        auto& state = *static_cast<Open*>(user);
+        if (contact != state.pending)
+            return false;
+        state.pending = 0;
+        // A new message arriving during the UI callback must stay unread.
+        uint32_t id = 0;
+        state.sent = phone_sms_send(*state.owner, contact, "Later", 0, 0, id) == VISE_OK;
+        return true;
+    };
+    phone_comms_set_hooks(native, hooks);
+    uint32_t id = 0;
+    CHECK(phone_sms_send(native, 11, "Older", 0, 0, id) == VISE_OK);
+    CHECK(phone_sms_send(native, 22, "First", 0, 0, id) == VISE_OK);
+    CHECK(phone_sms_send(native, 22, "Second", 0, 0, id) == VISE_OK);
+    int32_t result = -1;
+    uint32_t unread = 0;
+    CHECK(phone_sms_poll_reply(native, 11, -2, result, unread) == VISE_OK);
+    CHECK(!result && unread == 1 && open.pending == 22);
+    CHECK(phone_sms_poll_reply(native, 22, -2, result, unread) == VISE_OK);
+    CHECK(result == 1 && unread == 2 && open.sent);
+    CHECK(phone_sms_poll_reply(native, 22, -2, result, unread) == VISE_OK);
+    CHECK(!result && unread == 1);
+    CHECK(phone_comms_unread(native, 11) == 1 && phone_comms_unread(native, 22) == 1);
+    CHECK(phone_sms_poll_reply(native, 22, -3, result, unread) == VISE_OK);
+    CHECK(result == -1 && phone_comms_unread(native, 22) == 1);
     return 0;
 }
 
@@ -757,18 +816,20 @@ int test_register_and_utf8()
     CHECK(registry.invoke(phone_notify_native_hash, ctx) == VISE_OK);
     CHECK(ctx.return_u64() != 0u);
     CHECK(!mock.hint_picture && mock.hint_duration == 4000);
+    CHECK(mock.hint_contact == joaat("Lucia"));
     for (uint32_t i = 0; i <= phone_comms_max_notifications; ++i) {
         ctx.reset();
         ctx.push_u64(1);
         ctx.push_ptr("Lucia");
         ctx.push_ptr("Hi");
         ctx.push_ptr("Body");
-        ctx.push_u64(0);
+        ctx.push_u64(phone_notify_sms);
         ctx.push_u64(0x123456789ABCDEF0ull);
         ctx.push_u64(2500);
         CHECK(registry.invoke(phone_notify_native_hash, ctx) == VISE_OK);
         CHECK(ctx.return_u64() == 10 && mock.hint_picture == 0x123456789ABCDEF0ull);
         CHECK(mock.hint_duration == 2500);
+        CHECK(mock.hint_contact == 1 && mock.last_style == phone_notify_sms);
     }
 
     ctx.reset();
@@ -805,6 +866,8 @@ int main()
     if (const int rc = test_sms_thread())
         return rc;
     if (const int rc = test_sms_native_select())
+        return rc;
+    if (const int rc = test_sms_direct_open())
         return rc;
     if (const int rc = test_stock_mirror())
         return rc;

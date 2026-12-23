@@ -93,8 +93,6 @@ using SwapChainResizeBuffers1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
 using QueueExecuteCommandListsFn = void(WINAPI*)(ID3D12CommandQueue* queue,
                                                  UINT num_command_lists,
                                                  ID3D12CommandList* const* command_lists);
-using SwapChainSetColorSpace1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
-                                                   DXGI_COLOR_SPACE_TYPE color_space);
 
 // ReShade / RenoDX add-ons can upgrade or wrap swapchain backbuffers with
 // TYPELESS formats; D3D12 RTVs and ImGui's DX12 PSO require a typed format.
@@ -184,7 +182,6 @@ SwapChainPresent1Fn g_orig_present1 = nullptr;
 SwapChainResizeBuffersFn g_orig_resize_buffers = nullptr;
 SwapChainResizeBuffers1Fn g_orig_resize_buffers1 = nullptr;
 QueueExecuteCommandListsFn g_orig_execute_lists = nullptr;
-SwapChainSetColorSpace1Fn g_orig_set_color_space1 = nullptr;
 uint32_t g_overlay_active_detours = 0u;
 DWORD g_overlay_detour_tid = 0u;
 uint64_t g_overlay_generation = 0u;
@@ -1804,12 +1801,14 @@ void Dx12ImGuiOverlay::set_hud_fn(RenderFn fn)
     has_hud_fn_.store(has_fn, std::memory_order_release);
 }
 
-void Dx12ImGuiOverlay::set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked)
+void Dx12ImGuiOverlay::set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked,
+                                  InputFilter filter)
 {
     std::lock_guard<std::mutex> lock(config_mutex_);
     const bool has_fn = static_cast<bool>(fn);
     key_fn_ = std::move(fn);
     key_blocked_ = std::move(blocked);
+    input_filter_ = std::move(filter);
     has_key_fn_.store(has_fn, std::memory_order_release);
 }
 
@@ -5269,17 +5268,32 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         }
     }
 
-    if ((message == WM_KEYDOWN || message == WM_KEYUP ||
+    const bool mouse = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+                       message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ||
+                       message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK ||
+                       message == WM_MOUSEWHEEL;
+    if ((mouse || message == WM_KEYDOWN || message == WM_KEYUP ||
          message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
         has_key_fn_.load(std::memory_order_acquire)) {
+        InputFilter filter;
         KeyFn key_cb;
         std::function<bool(uint32_t)> blocked;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             key_cb = key_fn_;
             blocked = key_blocked_;
+            filter = input_filter_;
         }
-        if (key_cb) {
+        // The HUD runs even when the overlay's ImGui windows are hidden.
+        if (mouse) {
+            const bool left = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+                              message == WM_LBUTTONDBLCLK;
+            const bool pressed = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN;
+            if (filter && (message == WM_MOUSEWHEEL
+                               ? filter(0, false, GET_WHEEL_DELTA_WPARAM(wparam))
+                               : filter(left ? VK_LBUTTON : VK_RBUTTON, pressed, 0)))
+                return 1;
+        } else if (key_cb) {
             const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
             uint32_t mods = VISE_KEY_MOD_NONE;
             if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
@@ -5290,10 +5304,13 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 mods |= VISE_KEY_MOD_ALT;
             if (down && (lparam & (static_cast<LPARAM>(1) << 30)) != 0)
                 mods |= VISE_KEY_MOD_REPEAT;
-            key_cb(static_cast<uint32_t>(wparam), down, mods);
+            const auto vk = static_cast<uint32_t>(wparam);
+            if (filter && filter(vk, down && !(mods & VISE_KEY_MOD_REPEAT), 0))
+                return 1;
+            key_cb(vk, down, mods);
+            if (blocked && blocked(vk))
+                return 1;
         }
-        if (blocked && blocked(static_cast<uint32_t>(wparam)))
-            return 1;
     }
 
     if (swallow_keys_.load(std::memory_order_acquire)) {

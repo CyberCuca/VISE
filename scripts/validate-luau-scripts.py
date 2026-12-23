@@ -328,6 +328,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
+    "VISE::_START_GPS_ROUTE_TO_BLIP": "i32,u32,u32,i32->i32",
     "VISE::_SET_ENTITY_CAN_BREAK": "h,b->i32",
     "VISE::_ADD_CASH": "u32,i64->i64",
     "VISE::_GET_BANK_BALANCE": "u32->i64",
@@ -429,6 +430,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
+    "0X5649534547505332": "VISE::_START_GPS_ROUTE_TO_BLIP",
     "0X5649534546524731": "VISE::_SET_ENTITY_CAN_BREAK",
     "0X5649534543415331": "VISE::_ADD_CASH",
     "0X5649534542414E4B": "VISE::_GET_BANK_BALANCE",
@@ -2973,6 +2975,7 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "app_remove",
             "app_poll",
             "app_lock",
+            "app_dot",
             "label_watch",
             "label_show",
             "label_rows",
@@ -3695,6 +3698,22 @@ def validate_source(
             hashes_checked += 1
             checked_call_targets.add((m.start("target"), m.end("target")))
             h_key = unquoted.upper()
+            in_string = masked_code[m.start()] != code[m.start()]
+            if fn == "call" and unquoted == target_raw and not in_string:
+                diagnostics.append(
+                    Diagnostic(
+                        file=file_label,
+                        line=line,
+                        column=col,
+                        severity="error",
+                        rule="unquoted-native-hash",
+                        hash=normalize_hex64(h_key),
+                        message=(
+                            f'vise.native.call takes a hash as a string. Write "{normalize_hex64(h_key)}": '
+                            "a Luau number does not hold all 64 bits, and the call fails."
+                        ),
+                    )
+                )
             vise_name = VISE_BUILTIN_NATIVE_HASHES.get(h_key)
             entry = catalog.by_hash.get(h_key)
             if vise_name is not None:
